@@ -6,9 +6,9 @@
 
 ## 日本語
 
-Vulkan Compute を用いた **Tor v3 (Ed25519)** `.onion` アドレスの高速 vanity マイナーです。Apple Silicon（M2 / Asahi Linux・Mesa Honeykrisp）向けに 4 ステージパイプライン（`FWD` / `INV` / `STEP` / `BWD`）と 16 乗算プリフィルタを実装しています。
+Vulkan Compute を用いた **Tor v3 (Ed25519)** `.onion` アドレスの高速 vanity マイナーです。Apple Silicon（M2 / Linux・Mesa Honeykrisp）向けに 4 ステージパイプライン（`FWD` / `INV` / `STEP` / `BWD`）と 16 乗算プリフィルタを実装しています。
 
-### ベンチマーク（Apple M2 G14G B0 / Asahi Linux / Mesa 27）
+### ベンチマーク（Apple M2 G14G B0 / Omarchy M / Mesa 27）
 
 | 構成 | Mesa | 実効速度 | 備考 |
 |---|---|---:|---|
@@ -47,9 +47,9 @@ MESA_PATCHED_ICD=/path/to/asahi_devenv_icd.aarch64.json ./bench_v16.sh
 
 ## English
 
-A high-speed **Tor v3 (Ed25519)** `.onion` vanity address miner powered by Vulkan Compute, featuring a 4-stage pipeline (`FWD` / `INV` / `STEP` / `BWD`) and a 16-multiply prefilter tuned for Apple Silicon (M2 on Asahi Linux / Mesa Honeykrisp).
+A high-speed **Tor v3 (Ed25519)** `.onion` vanity address miner powered by Vulkan Compute, featuring a 4-stage pipeline (`FWD` / `INV` / `STEP` / `BWD`) and a 16-multiply prefilter tuned for Apple Silicon (M2 on Linux / Mesa Honeykrisp).
 
-### Benchmark (Apple M2 G14G B0 / Asahi Linux / Mesa 27)
+### Benchmark (Apple M2 G14G B0 / Omarchy M / Mesa 27)
 
 | Variant | Mesa Driver | Throughput | Notes |
 |---|---|---:|---|
