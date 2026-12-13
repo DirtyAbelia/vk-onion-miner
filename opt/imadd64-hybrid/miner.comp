@@ -1,0 +1,766 @@
+// vk-onion-miner — Pure 32-bit Vulkan 1.2 Compute Shader for Tor v3 (Ed25519)
+// 4-stage pipeline: STAGE_FWD -> STAGE_INV -> STAGE_STEP -> STAGE_BWD
+// Features: Top-first branchless mod (2^255-19), fused fe_mul_add, AB reformulation,
+//           zero-false-negative 16-mul prefilter, and uvec4 coalesced SoA memory.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#ifndef BATCH_N
+#define BATCH_N 511
+#endif
+
+#ifndef INV_CHUNK
+#define INV_CHUNK 16
+#endif
+
+#ifndef WORKGROUP_SIZE
+#define WORKGROUP_SIZE 128
+#endif
+
+// SHMEM_BWD: 0 = keep r0,dt0,dy0sq in regs, 1 = offload r0 & dy0sq to shmem (-16 live regs)
+#ifndef SHMEM_BWD
+#define SHMEM_BWD 0
+#endif
+
+#define SCRATCH_SLOTS (BATCH_N * 2u + 3u)
+#define MAX_HITS 16384u
+
+#if defined(STAGE_INV)
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = WORKGROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+struct fe {
+    uint v[8];
+};
+
+struct QPair {
+    uvec4 a0;
+    uvec4 a1;
+    uvec4 b0;
+    uvec4 b1;
+};
+
+struct QBwdEntry {
+    uvec4 a0; uvec4 a1; // k < BATCH_N: x_k^2           | k == BATCH_N: (qsy - qsx)/2
+    uvec4 b0; uvec4 b1; // k < BATCH_N: s_k = x_k / y_k | k == BATCH_N: (qsy + qsx)/2
+    uvec4 c0; uvec4 c1; // k < BATCH_N: t_k = x_k * y_k | k == BATCH_N: FE_D
+};
+
+struct HitRecord {
+    uint tid;
+    uint iter;
+    int  k_signed;
+    uint pad;
+};
+
+layout(std430, binding = 0) readonly buffer QFwdBuf {
+    QPair Q_fwd[];
+};
+
+layout(std430, binding = 1) readonly buffer QBwdBuf {
+    QBwdEntry Q_bwd[];
+};
+
+layout(std430, binding = 2) buffer StateBuf {
+    uvec4 states[];
+};
+
+layout(std430, binding = 3) buffer HitBuf {
+    uint hit_count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    HitRecord hits[];
+};
+
+layout(std430, binding = 4) buffer ScratchBuf {
+    uvec4 scratch[];
+};
+
+layout(std430, binding = 5) buffer TotalsBuf {
+    uvec4 totals[];
+};
+
+layout(std430, binding = 6) buffer StepBuf {
+    uvec4 step_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint num_threads;
+    uint iter_idx;
+    uint target0;
+    uint target1;
+    uint mask0;
+    uint mask1;
+    uint digit_mask;
+    uint pad;
+} pc;
+
+// --- 8-limb 64-bit MAC arithmetic targeting AGX 64-bit imadd $dr + iadd $dr ---
+// Each MAC_Z/MAC_F -> 1x imadd $dr (0 csel)
+// Each MAC_A       -> 1x imadd $dr + 1x iadd $dr (0 csel, down from 7 ops in pure-32bit!)
+#define SUB_STEP(a, b, dst, br) { \
+    uint _b1, _b2; \
+    uint _d = usubBorrow((a), (b), _b1); \
+    dst = usubBorrow(_d, (br), _b2); \
+    br = _b1 + _b2; \
+}
+
+#define MAC_Z(ai, bj, dst, c) { \
+    uvec2 _u = unpackUint2x32(uint64_t(ai) * uint64_t(bj) + uint64_t(c)); \
+    dst = _u.x; \
+    c = _u.y; \
+}
+
+#define MAC_F(ai, bj, dst, c) { \
+    uvec2 _u = unpackUint2x32(uint64_t(ai) * uint64_t(bj) + uint64_t(dst)); \
+    dst = _u.x; \
+    c = _u.y; \
+}
+
+#define MAC_A(ai, bj, dst, c) { \
+    uvec2 _u = unpackUint2x32(uint64_t(ai) * uint64_t(bj) + uint64_t(dst)); \
+    uint _k; \
+    dst = uaddCarry(_u.x, (c), _k); \
+    c = _u.y + _k; \
+}
+
+#define MUL8_ROW(ai, b, d0, d1, d2, d3, d4, d5, d6, d7, d8) { \
+    uint _rc; \
+    MAC_F(ai, b.v[0], d0, _rc); \
+    MAC_A(ai, b.v[1], d1, _rc); \
+    MAC_A(ai, b.v[2], d2, _rc); \
+    MAC_A(ai, b.v[3], d3, _rc); \
+    MAC_A(ai, b.v[4], d4, _rc); \
+    MAC_A(ai, b.v[5], d5, _rc); \
+    MAC_A(ai, b.v[6], d6, _rc); \
+    MAC_A(ai, b.v[7], d7, _rc); \
+    d8 = _rc; \
+}
+
+#define SQ_DIAG(ai, d_lo, d_hi, carry) { \
+    uvec2 _u = unpackUint2x32(uint64_t(ai) * uint64_t(ai) + uint64_t(d_lo)); \
+    uint _k1, _k2; \
+    d_lo = uaddCarry(_u.x, (carry), _k1); \
+    d_hi = uaddCarry(d_hi, _u.y + _k1, _k2); \
+    carry = _k2; \
+}
+
+#define RED_STEP(lo_in, hi_in, dst, carry) { \
+    uvec2 _u = unpackUint2x32(uint64_t(hi_in) * uint64_t(38u) + uint64_t(lo_in)); \
+    uint _k; \
+    dst = uaddCarry(_u.x, (carry), _k); \
+    carry = _u.y + _k; \
+}
+
+fe fe_one() {
+    fe r;
+    r.v[0] = 1u; r.v[1] = 0u; r.v[2] = 0u; r.v[3] = 0u;
+    r.v[4] = 0u; r.v[5] = 0u; r.v[6] = 0u; r.v[7] = 0u;
+    return r;
+}
+
+fe fe_add(fe a, fe b) {
+    fe r;
+    uvec2 u7 = unpackUint2x32(uint64_t(a.v[7]) + uint64_t(b.v[7]));
+    uint top = (u7.y << 1u) | (u7.x >> 31u);
+    uint r7_base = u7.x & 0x7FFFFFFFu;
+    uint extra = (top << 4u) + (top << 1u) + top;
+
+    uvec2 u;
+    u = unpackUint2x32(uint64_t(a.v[0]) + uint64_t(b.v[0]) + uint64_t(extra)); r.v[0] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[1]) + uint64_t(b.v[1]) + uint64_t(u.y));   r.v[1] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[2]) + uint64_t(b.v[2]) + uint64_t(u.y));   r.v[2] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[3]) + uint64_t(b.v[3]) + uint64_t(u.y));   r.v[3] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[4]) + uint64_t(b.v[4]) + uint64_t(u.y));   r.v[4] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[5]) + uint64_t(b.v[5]) + uint64_t(u.y));   r.v[5] = u.x;
+    u = unpackUint2x32(uint64_t(a.v[6]) + uint64_t(b.v[6]) + uint64_t(u.y));   r.v[6] = u.x;
+    r.v[7] = r7_base + u.y;
+    return r;
+}
+
+fe fe_sub(fe a, fe b) {
+    fe r;
+    uint br;
+    r.v[0] = usubBorrow(a.v[0], b.v[0], br);
+    SUB_STEP(a.v[1], b.v[1], r.v[1], br);
+    SUB_STEP(a.v[2], b.v[2], r.v[2], br);
+    SUB_STEP(a.v[3], b.v[3], r.v[3], br);
+    SUB_STEP(a.v[4], b.v[4], r.v[4], br);
+    SUB_STEP(a.v[5], b.v[5], r.v[5], br);
+    SUB_STEP(a.v[6], b.v[6], r.v[6], br);
+    SUB_STEP(a.v[7], b.v[7], r.v[7], br);
+
+    uint b1;
+    r.v[0] = usubBorrow(r.v[0], (0u - br) & 38u, b1);
+    r.v[1] = usubBorrow(r.v[1], b1, b1);
+    r.v[2] = usubBorrow(r.v[2], b1, b1);
+    r.v[3] = usubBorrow(r.v[3], b1, b1);
+    r.v[4] = usubBorrow(r.v[4], b1, b1);
+    r.v[5] = usubBorrow(r.v[5], b1, b1);
+    r.v[6] = usubBorrow(r.v[6], b1, b1);
+    r.v[7] = usubBorrow(r.v[7], b1, b1);
+    r.v[0] -= (0u - b1) & 38u;
+    return r;
+}
+
+fe fe_reduce512(
+    uint t0, uint t1, uint t2, uint t3, uint t4, uint t5, uint t6, uint t7,
+    uint t8, uint t9, uint t10, uint t11, uint t12, uint t13, uint t14, uint t15
+) {
+    uvec2 u15 = unpackUint2x32(uint64_t(t15) * uint64_t(38u) + uint64_t(t7));
+    uint top = (u15.y << 1u) | (u15.x >> 31u);
+    uint r7_base = u15.x & 0x7FFFFFFFu;
+    uint carry = (top << 4u) + (top << 1u) + top;
+
+    fe r;
+    RED_STEP(t0, t8,  r.v[0], carry);
+    RED_STEP(t1, t9,  r.v[1], carry);
+    RED_STEP(t2, t10, r.v[2], carry);
+    RED_STEP(t3, t11, r.v[3], carry);
+    RED_STEP(t4, t12, r.v[4], carry);
+    RED_STEP(t5, t13, r.v[5], carry);
+    RED_STEP(t6, t14, r.v[6], carry);
+    r.v[7] = r7_base + carry;
+    return r;
+}
+
+fe fe_mul(fe a, fe b) {
+    uint t0, t1, t2, t3, t4, t5, t6, t7;
+    uint t8, t9, t10, t11, t12, t13, t14, t15;
+    uint c;
+
+    uvec2 u0 = unpackUint2x32(uint64_t(a.v[0]) * uint64_t(b.v[0]));
+    t0 = u0.x; c = u0.y;
+    MAC_Z(a.v[0], b.v[1], t1, c);
+    MAC_Z(a.v[0], b.v[2], t2, c);
+    MAC_Z(a.v[0], b.v[3], t3, c);
+    MAC_Z(a.v[0], b.v[4], t4, c);
+    MAC_Z(a.v[0], b.v[5], t5, c);
+    MAC_Z(a.v[0], b.v[6], t6, c);
+    MAC_Z(a.v[0], b.v[7], t7, c);
+    t8 = c;
+
+    MUL8_ROW(a.v[1], b, t1, t2, t3, t4, t5, t6, t7, t8, t9);
+    MUL8_ROW(a.v[2], b, t2, t3, t4, t5, t6, t7, t8, t9, t10);
+    MUL8_ROW(a.v[3], b, t3, t4, t5, t6, t7, t8, t9, t10, t11);
+    MUL8_ROW(a.v[4], b, t4, t5, t6, t7, t8, t9, t10, t11, t12);
+    MUL8_ROW(a.v[5], b, t5, t6, t7, t8, t9, t10, t11, t12, t13);
+    MUL8_ROW(a.v[6], b, t6, t7, t8, t9, t10, t11, t12, t13, t14);
+    MUL8_ROW(a.v[7], b, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+
+    return fe_reduce512(t0, t1, t2, t3, t4, t5, t6, t7,
+                        t8, t9, t10, t11, t12, t13, t14, t15);
+}
+
+fe fe_mul_add(fe a, fe b, fe addend) {
+    uint t0 = addend.v[0], t1 = addend.v[1], t2 = addend.v[2], t3 = addend.v[3];
+    uint t4 = addend.v[4], t5 = addend.v[5], t6 = addend.v[6], t7 = addend.v[7];
+    uint t8, t9, t10, t11, t12, t13, t14, t15;
+
+    MUL8_ROW(a.v[0], b, t0, t1, t2, t3, t4, t5, t6, t7, t8);
+    MUL8_ROW(a.v[1], b, t1, t2, t3, t4, t5, t6, t7, t8, t9);
+    MUL8_ROW(a.v[2], b, t2, t3, t4, t5, t6, t7, t8, t9, t10);
+    MUL8_ROW(a.v[3], b, t3, t4, t5, t6, t7, t8, t9, t10, t11);
+    MUL8_ROW(a.v[4], b, t4, t5, t6, t7, t8, t9, t10, t11, t12);
+    MUL8_ROW(a.v[5], b, t5, t6, t7, t8, t9, t10, t11, t12, t13);
+    MUL8_ROW(a.v[6], b, t6, t7, t8, t9, t10, t11, t12, t13, t14);
+    MUL8_ROW(a.v[7], b, t7, t8, t9, t10, t11, t12, t13, t14, t15);
+
+    return fe_reduce512(t0, t1, t2, t3, t4, t5, t6, t7,
+                        t8, t9, t10, t11, t12, t13, t14, t15);
+}
+
+fe fe_sq(fe a) {
+    uint t0, t1, t2, t3, t4, t5, t6, t7;
+    uint t8, t9, t10, t11, t12, t13, t14, t15;
+    uint c;
+
+    uvec2 u0 = unpackUint2x32(uint64_t(a.v[0]) * uint64_t(a.v[1]));
+    t1 = u0.x; c = u0.y;
+    MAC_Z(a.v[0], a.v[2], t2, c);
+    MAC_Z(a.v[0], a.v[3], t3, c);
+    MAC_Z(a.v[0], a.v[4], t4, c);
+    MAC_Z(a.v[0], a.v[5], t5, c);
+    MAC_Z(a.v[0], a.v[6], t6, c);
+    MAC_Z(a.v[0], a.v[7], t7, c);
+    t8 = c;
+
+    MAC_F(a.v[1], a.v[2], t3, c);
+    MAC_A(a.v[1], a.v[3], t4, c);
+    MAC_A(a.v[1], a.v[4], t5, c);
+    MAC_A(a.v[1], a.v[5], t6, c);
+    MAC_A(a.v[1], a.v[6], t7, c);
+    MAC_A(a.v[1], a.v[7], t8, c);
+    t9 = c;
+
+    MAC_F(a.v[2], a.v[3], t5, c);
+    MAC_A(a.v[2], a.v[4], t6, c);
+    MAC_A(a.v[2], a.v[5], t7, c);
+    MAC_A(a.v[2], a.v[6], t8, c);
+    MAC_A(a.v[2], a.v[7], t9, c);
+    t10 = c;
+
+    MAC_F(a.v[3], a.v[4], t7, c);
+    MAC_A(a.v[3], a.v[5], t8, c);
+    MAC_A(a.v[3], a.v[6], t9, c);
+    MAC_A(a.v[3], a.v[7], t10, c);
+    t11 = c;
+
+    MAC_F(a.v[4], a.v[5], t9, c);
+    MAC_A(a.v[4], a.v[6], t10, c);
+    MAC_A(a.v[4], a.v[7], t11, c);
+    t12 = c;
+
+    MAC_F(a.v[5], a.v[6], t11, c);
+    MAC_A(a.v[5], a.v[7], t12, c);
+    t13 = c;
+
+    MAC_F(a.v[6], a.v[7], t13, c);
+    t14 = c;
+
+    t15 = t14 >> 31u;
+    t14 = (t14 << 1u) | (t13 >> 31u);
+    t13 = (t13 << 1u) | (t12 >> 31u);
+    t12 = (t12 << 1u) | (t11 >> 31u);
+    t11 = (t11 << 1u) | (t10 >> 31u);
+    t10 = (t10 << 1u) | (t9  >> 31u);
+    t9  = (t9  << 1u) | (t8  >> 31u);
+    t8  = (t8  << 1u) | (t7  >> 31u);
+    t7  = (t7  << 1u) | (t6  >> 31u);
+    t6  = (t6  << 1u) | (t5  >> 31u);
+    t5  = (t5  << 1u) | (t4  >> 31u);
+    t4  = (t4  << 1u) | (t3  >> 31u);
+    t3  = (t3  << 1u) | (t2  >> 31u);
+    t2  = (t2  << 1u) | (t1  >> 31u);
+    t1  = (t1  << 1u);
+
+    uvec2 d0 = unpackUint2x32(uint64_t(a.v[0]) * uint64_t(a.v[0]));
+    t0 = d0.x;
+    uvec2 c0 = unpackUint2x32(uint64_t(t1) + uint64_t(d0.y));
+    t1 = c0.x;
+    uint carry = c0.y;
+    SQ_DIAG(a.v[1], t2,  t3,  carry);
+    SQ_DIAG(a.v[2], t4,  t5,  carry);
+    SQ_DIAG(a.v[3], t6,  t7,  carry);
+    SQ_DIAG(a.v[4], t8,  t9,  carry);
+    SQ_DIAG(a.v[5], t10, t11, carry);
+    SQ_DIAG(a.v[6], t12, t13, carry);
+    SQ_DIAG(a.v[7], t14, t15, carry);
+
+    return fe_reduce512(t0, t1, t2, t3, t4, t5, t6, t7,
+                        t8, t9, t10, t11, t12, t13, t14, t15);
+}
+
+// --- 128-bit uvec4 vectorized Coalesced SoA accessors ---
+fe unpack_fe(uvec4 a, uvec4 b) {
+    fe r;
+    r.v[0] = a.x; r.v[1] = a.y; r.v[2] = a.z; r.v[3] = a.w;
+    r.v[4] = b.x; r.v[5] = b.y; r.v[6] = b.z; r.v[7] = b.w;
+    return r;
+}
+
+fe load_state(uint comp, uint tid) {
+    uint N = pc.num_threads;
+    uint base = comp * 2u * N + tid;
+    return unpack_fe(states[base], states[base + N]);
+}
+
+void store_state(uint comp, uint tid, fe a) {
+    uint N = pc.num_threads;
+    uint base = comp * 2u * N + tid;
+    states[base]     = uvec4(a.v[0], a.v[1], a.v[2], a.v[3]);
+    states[base + N] = uvec4(a.v[4], a.v[5], a.v[6], a.v[7]);
+}
+
+fe load_step(uint comp, uint tid) {
+    uint N = pc.num_threads;
+    uint base = comp * 2u * N + tid;
+    return unpack_fe(step_data[base], step_data[base + N]);
+}
+
+void store_step(uint comp, uint tid, fe a) {
+    uint N = pc.num_threads;
+    uint base = comp * 2u * N + tid;
+    step_data[base]     = uvec4(a.v[0], a.v[1], a.v[2], a.v[3]);
+    step_data[base + N] = uvec4(a.v[4], a.v[5], a.v[6], a.v[7]);
+}
+
+void store_scratch(uint wg, uint slot, uint lid, fe a) {
+    uint base = (wg * SCRATCH_SLOTS + slot) * (WORKGROUP_SIZE * 2u) + lid;
+    scratch[base]                  = uvec4(a.v[0], a.v[1], a.v[2], a.v[3]);
+    scratch[base + WORKGROUP_SIZE] = uvec4(a.v[4], a.v[5], a.v[6], a.v[7]);
+}
+
+fe load_scratch(uint wg, uint slot, uint lid) {
+    uint base = (wg * SCRATCH_SLOTS + slot) * (WORKGROUP_SIZE * 2u) + lid;
+    return unpack_fe(scratch[base], scratch[base + WORKGROUP_SIZE]);
+}
+
+void store_total(uint slot_i, uint inv_tid, uint num_inv, fe a) {
+    uint base = slot_i * 2u * num_inv + inv_tid;
+    totals[base]           = uvec4(a.v[0], a.v[1], a.v[2], a.v[3]);
+    totals[base + num_inv] = uvec4(a.v[4], a.v[5], a.v[6], a.v[7]);
+}
+
+fe load_total(uint slot_i, uint inv_tid, uint num_inv) {
+    uint base = slot_i * 2u * num_inv + inv_tid;
+    return unpack_fe(totals[base], totals[base + num_inv]);
+}
+
+// Extract 5-bit Tor v3 Base32 character idx (0..11) from canonical little-endian (y0, y1)
+uint b32_char(uint y0, uint y1, uint idx) {
+    uint be0 = ((y0 & 0xFFu) << 24u) | ((y0 & 0xFF00u) << 8u) |
+               ((y0 >> 8u) & 0xFF00u) | (y0 >> 24u);
+    uint be1 = ((y1 & 0xFFu) << 24u) | ((y1 & 0xFF00u) << 8u) |
+               ((y1 >> 8u) & 0xFF00u) | (y1 >> 24u);
+    uint bp = idx * 5u;
+    if (bp <= 27u) return (be0 >> (27u - bp)) & 31u;
+    if (bp >= 32u) return (be1 >> (59u - bp)) & 31u;
+    return ((be0 & 3u) << 3u) | (be1 >> 29u);
+}
+
+bool check_prefix_y01(uint y0, uint y1) {
+    if (((y0 & pc.mask0) != pc.target0) || ((y1 & pc.mask1) != pc.target1)) {
+        return false;
+    }
+    uint dm = pc.digit_mask;
+    while (dm != 0u) {
+        uint ci = uint(findLSB(dm));
+        if (b32_char(y0, y1, ci) < 26u) return false;
+        dm &= dm - 1u;
+    }
+    return true;
+}
+
+bool check_prefix_words(uint w0, uint w1, uint w7) {
+    uint q = (0u - (w7 >> 31u)) & 19u;
+    uint c;
+    uint y0 = uaddCarry(w0, q, c);
+    uint y1 = w1 + c;
+    return check_prefix_y01(y0, y1);
+}
+
+// Exact canonical reduction of fe (v[7] <= 0x80000026) -> canonical (y0, y1) mod (2^255 - 19)
+bool check_prefix_fe(fe a) {
+    uint top = a.v[7] >> 31u;
+    a.v[7] &= 0x7FFFFFFFu;
+    uint c;
+    a.v[0] = uaddCarry(a.v[0], (0u - top) & 19u, c);
+    a.v[1] = uaddCarry(a.v[1], c, c);
+    a.v[2] = uaddCarry(a.v[2], c, c);
+    a.v[3] = uaddCarry(a.v[3], c, c);
+    a.v[4] = uaddCarry(a.v[4], c, c);
+    a.v[5] = uaddCarry(a.v[5], c, c);
+    a.v[6] = uaddCarry(a.v[6], c, c);
+    a.v[7] += c;
+
+    // Handle rare [P, 2^255 - 1] range: adding 19 sets bit 31 of v[7] iff a >= P
+    uint t0, t1, t7, tc;
+    t0 = uaddCarry(a.v[0], 19u, tc);
+    t1 = uaddCarry(a.v[1], tc, tc);
+    uaddCarry(a.v[2], tc, tc);
+    uaddCarry(a.v[3], tc, tc);
+    uaddCarry(a.v[4], tc, tc);
+    uaddCarry(a.v[5], tc, tc);
+    uaddCarry(a.v[6], tc, tc);
+    t7 = a.v[7] + tc;
+
+    uint ge_p = t7 >> 31u;
+    uint y0 = (ge_p != 0u) ? t0 : a.v[0];
+    uint y1 = (ge_p != 0u) ? t1 : a.v[1];
+    return check_prefix_y01(y0, y1);
+}
+
+#define MULHI_ADD(ai, bj) { \
+    uint _mhi, _mlo; \
+    umulExtended((ai), (bj), _mhi, _mlo); \
+    hi_acc += _mhi; \
+}
+
+uint prefilter_est0(fe a, fe b) {
+    uint hi_acc = 0u;
+    MULHI_ADD(a.v[0], b.v[7]);
+    MULHI_ADD(a.v[1], b.v[6]);
+    MULHI_ADD(a.v[2], b.v[5]);
+    MULHI_ADD(a.v[3], b.v[4]);
+    MULHI_ADD(a.v[4], b.v[3]);
+    MULHI_ADD(a.v[5], b.v[2]);
+    MULHI_ADD(a.v[6], b.v[1]);
+    MULHI_ADD(a.v[7], b.v[0]);
+
+    uint lo8 = a.v[1] * b.v[7] + a.v[2] * b.v[6] + a.v[3] * b.v[5] + a.v[4] * b.v[4]
+             + a.v[5] * b.v[3] + a.v[6] * b.v[2] + a.v[7] * b.v[1];
+
+    return a.v[0] * b.v[0] + (hi_acc + lo8) * 38u;
+}
+
+void record_hit(uint tid, uint iter, int k_signed) {
+    uint idx = atomicAdd(hit_count, 1u);
+    if (idx < MAX_HITS) {
+        hits[idx].tid = tid;
+        hits[idx].iter = iter;
+        hits[idx].k_signed = k_signed;
+        hits[idx].pad = 0u;
+    }
+}
+
+// ============================================================================
+// STAGE 1: FORWARD (Unpeeled + fe_one() init + fused fe_mul_add -> 0 branches, 2 mul sites!)
+// ============================================================================
+#if defined(STAGE_FWD)
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+    uint N   = pc.num_threads;
+
+    uvec4 y_lo = states[2u * N + tid];
+    uvec4 y_hi = states[3u * N + tid];
+    if (check_prefix_words(y_lo.x, y_lo.y, y_hi.w)) {
+        record_hit(tid, pc.iter_idx, 0);
+    }
+
+    fe t0_sq = fe_sq(load_state(2u, tid));
+    fe acc_prod = fe_one();
+
+    for (int k = 0; k < BATCH_N; k++) {
+        fe D_tilde = fe_mul_add(t0_sq, unpack_fe(Q_fwd[k].b0, Q_fwd[k].b1),
+                                       unpack_fe(Q_fwd[k].a0, Q_fwd[k].a1));
+        acc_prod   = fe_mul(acc_prod, D_tilde);
+        store_scratch(wg, uint(k * 2 + 0), lid, D_tilde);
+        store_scratch(wg, uint(k * 2 + 1), lid, acc_prod);
+    }
+
+    fe t0 = load_state(2u, tid);
+    fe x0 = load_state(0u, tid);
+    fe Cs = fe_mul(t0, unpack_fe(Q_fwd[BATCH_N].a0, Q_fwd[BATCH_N].a1));
+    fe Ds = fe_sub(fe_one(), fe_sq(Cs));
+    fe prod_ds = fe_mul(acc_prod, Ds);
+
+    store_scratch(wg, uint(BATCH_N * 2 + 0), lid, Cs);
+    store_scratch(wg, uint(BATCH_N * 2 + 1), lid, Ds);
+    store_scratch(wg, uint(BATCH_N * 2 + 2), lid, prod_ds);
+
+    fe my_total = fe_mul(prod_ds, x0);
+
+    uint num_inv = N / INV_CHUNK;
+    uint slot_i  = tid / num_inv;
+    uint inv_tid = tid - slot_i * num_inv;
+    store_total(slot_i, inv_tid, num_inv, my_total);
+}
+
+// ============================================================================
+// STAGE 2: GLOBAL BATCH INVERT
+// ============================================================================
+#elif defined(STAGE_INV)
+shared uint sh_pf[INV_CHUNK][8][32];
+
+fe fe_sq_n(fe a, int n) {
+    for (int i = 0; i < n; i++) a = fe_sq(a);
+    return a;
+}
+
+fe fe_invert(fe z) {
+    fe z2  = fe_sq(z);
+    fe z9  = fe_mul(fe_sq_n(z2, 2), z);
+    fe z11 = fe_mul(z9, z2);
+    fe t0  = fe_mul(fe_sq(z11), z9);
+    fe t1  = fe_mul(fe_sq_n(t0, 5), t0);
+    fe t2  = fe_mul(fe_sq_n(t1, 10), t1);
+    fe t3  = fe_mul(fe_sq_n(t2, 20), t2);
+    t2     = fe_mul(fe_sq_n(t3, 10), t1);
+    t3     = fe_mul(fe_sq_n(t2, 50), t2);
+    fe t4  = fe_mul(fe_sq_n(t3, 100), t3);
+    t3     = fe_mul(fe_sq_n(t4, 50), t2);
+    return fe_mul(fe_sq_n(t3, 5), z11);
+}
+
+void store_sh_pf(uint slot_i, uint lid, fe a) {
+    sh_pf[slot_i][0][lid] = a.v[0]; sh_pf[slot_i][1][lid] = a.v[1];
+    sh_pf[slot_i][2][lid] = a.v[2]; sh_pf[slot_i][3][lid] = a.v[3];
+    sh_pf[slot_i][4][lid] = a.v[4]; sh_pf[slot_i][5][lid] = a.v[5];
+    sh_pf[slot_i][6][lid] = a.v[6]; sh_pf[slot_i][7][lid] = a.v[7];
+}
+
+fe load_sh_pf(uint slot_i, uint lid) {
+    fe r;
+    r.v[0] = sh_pf[slot_i][0][lid]; r.v[1] = sh_pf[slot_i][1][lid];
+    r.v[2] = sh_pf[slot_i][2][lid]; r.v[3] = sh_pf[slot_i][3][lid];
+    r.v[4] = sh_pf[slot_i][4][lid]; r.v[5] = sh_pf[slot_i][5][lid];
+    r.v[6] = sh_pf[slot_i][6][lid]; r.v[7] = sh_pf[slot_i][7][lid];
+    return r;
+}
+
+void main() {
+    uint g       = gl_GlobalInvocationID.x;
+    uint lid     = gl_LocalInvocationID.x;
+    uint num_inv = pc.num_threads / INV_CHUNK;
+
+    fe pf = load_total(0u, g, num_inv);
+    store_sh_pf(0u, lid, pf);
+    for (uint i = 1u; i < INV_CHUNK; i++) {
+        fe v = load_total(i, g, num_inv);
+        pf = fe_mul(pf, v);
+        store_sh_pf(i, lid, pf);
+    }
+
+    fe inv = fe_invert(pf);
+
+    for (uint i = INV_CHUNK - 1u; i >= 1u; i--) {
+        fe prev_pf = load_sh_pf(i - 1u, lid);
+        fe v       = load_total(i, g, num_inv);
+        fe inv_i   = fe_mul(inv, prev_pf);
+        inv        = fe_mul(inv, v);
+        store_total(i, g, num_inv, inv_i);
+    }
+    store_total(0u, g, num_inv, inv);
+}
+
+// ============================================================================
+// STAGE 3: STEP
+// ============================================================================
+#elif defined(STAGE_STEP)
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+    uint N   = pc.num_threads;
+
+    fe x0 = load_state(0u, tid);
+    fe y0 = load_state(1u, tid);
+    fe t0 = load_state(2u, tid);
+
+    uint num_inv = N / INV_CHUNK;
+    uint slot_i  = tid / num_inv;
+    uint inv_tid = tid - slot_i * num_inv;
+    fe inv_total = load_total(slot_i, inv_tid, num_inv);
+
+    fe prod_ds    = load_scratch(wg, uint(BATCH_N * 2 + 2), lid);
+    fe inv_x0     = fe_mul(inv_total, prod_ds);
+    fe inv_ds_all = fe_mul(inv_total, x0);
+    fe r0         = fe_mul(y0, inv_x0);
+
+    fe Cs        = load_scratch(wg, uint(BATCH_N * 2 + 0), lid);
+    fe Ds        = load_scratch(wg, uint(BATCH_N * 2 + 1), lid);
+    fe prod_last = load_scratch(wg, uint((BATCH_N - 1) * 2 + 1), lid);
+
+    fe inv_Ds    = fe_mul(inv_ds_all, prod_last);
+    fe inv_d_all = fe_mul(inv_ds_all, Ds);
+
+    fe Vs     = fe_mul(Cs, inv_Ds);
+    fe inv_sp = fe_add(inv_Ds, Vs);
+    fe inv_sm = fe_sub(inv_Ds, Vs);
+
+    fe A = fe_mul(fe_sub(y0, x0), unpack_fe(Q_bwd[BATCH_N].a0, Q_bwd[BATCH_N].a1));
+    fe B = fe_mul(fe_add(y0, x0), unpack_fe(Q_bwd[BATCH_N].b0, Q_bwd[BATCH_N].b1));
+    fe x0_next = fe_mul(fe_sub(B, A), inv_sm);
+    fe y0_next = fe_mul(fe_add(B, A), inv_sp);
+    fe t0_next = fe_mul(x0_next, y0_next);
+
+    store_state(0u, tid, x0_next);
+    store_state(1u, tid, y0_next);
+    store_state(2u, tid, t0_next);
+
+    fe inv_all_x0 = fe_mul(inv_d_all, x0);
+    fe fe_d       = unpack_fe(Q_bwd[BATCH_N].c0, Q_bwd[BATCH_N].c1);
+    fe dt0        = fe_mul(fe_d, t0);
+    fe dy0sq      = fe_mul(fe_d, fe_sq(y0));
+
+    store_step(0u, tid, r0);
+    store_step(1u, tid, dt0);
+    store_step(2u, tid, inv_all_x0);
+    store_step(3u, tid, dy0sq);
+}
+
+// ============================================================================
+// STAGE 4: ULTRA-LEAN BACKWARD (Fused fe_mul_add + late-load D_tilde + peeled k=0)
+// ============================================================================
+#elif defined(STAGE_BWD)
+
+#if SHMEM_BWD
+shared uint sh_const[2][8][WORKGROUP_SIZE];
+
+void store_sh_c(uint slot, uint lid, fe a) {
+    sh_const[slot][0][lid] = a.v[0]; sh_const[slot][1][lid] = a.v[1];
+    sh_const[slot][2][lid] = a.v[2]; sh_const[slot][3][lid] = a.v[3];
+    sh_const[slot][4][lid] = a.v[4]; sh_const[slot][5][lid] = a.v[5];
+    sh_const[slot][6][lid] = a.v[6]; sh_const[slot][7][lid] = a.v[7];
+}
+
+fe load_sh_c(uint slot, uint lid) {
+    fe r;
+    r.v[0] = sh_const[slot][0][lid]; r.v[1] = sh_const[slot][1][lid];
+    r.v[2] = sh_const[slot][2][lid]; r.v[3] = sh_const[slot][3][lid];
+    r.v[4] = sh_const[slot][4][lid]; r.v[5] = sh_const[slot][5][lid];
+    r.v[6] = sh_const[slot][6][lid]; r.v[7] = sh_const[slot][7][lid];
+    return r;
+}
+
+#define GET_R0()    load_sh_c(0u, lid)
+#define GET_DY0SQ() load_sh_c(1u, lid)
+#else
+#define GET_R0()    r0
+#define GET_DY0SQ() dy0sq
+#endif
+
+#define BWD_CHECK_PAIR(k_idx, U_val) { \
+    fe _Ah = fe_mul_add(dt0, unpack_fe(Q_bwd[k_idx].a0, Q_bwd[k_idx].a1), GET_R0()); \
+    uint _eA = prefilter_est0((U_val), _Ah); \
+    fe _Bh = fe_mul_add(GET_DY0SQ(), unpack_fe(Q_bwd[k_idx].c0, Q_bwd[k_idx].c1), \
+                                     unpack_fe(Q_bwd[k_idx].b0, Q_bwd[k_idx].b1)); \
+    uint _eB = prefilter_est0((U_val), _Bh); \
+    uint _ep = _eA + _eB; \
+    uint _em = _eA - _eB - 2033u; \
+    bool _hp = ((_ep & hi_mask) == hi_tgt) || (((_ep + 4047u) & hi_mask) == hi_tgt); \
+    bool _hm = ((_em & hi_mask) == hi_tgt) || (((_em + 4047u) & hi_mask) == hi_tgt); \
+    if (_hp || _hm) { \
+        fe _Ah2 = fe_mul_add(dt0, unpack_fe(Q_bwd[k_idx].a0, Q_bwd[k_idx].a1), GET_R0()); \
+        for (uint _pass = 0u; _pass < 2u; _pass++) { \
+            bool _do = (_pass == 0u) ? _hp : _hm; \
+            if (_do) { \
+                fe _ab = (_pass == 0u) ? fe_add(_Ah2, _Bh) : fe_sub(_Ah2, _Bh); \
+                fe _yv = fe_mul((U_val), _ab); \
+                if (check_prefix_fe(_yv)) { \
+                    record_hit(tid, pc.iter_idx, (_pass == 0u) ? ((k_idx) + 1) : -((k_idx) + 1)); \
+                } \
+            } \
+        } \
+    } \
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+
+#if SHMEM_BWD
+    store_sh_c(0u, lid, load_step(0u, tid));
+    fe dt0        = load_step(1u, tid);
+    fe inv_all_x0 = load_step(2u, tid);
+    store_sh_c(1u, lid, load_step(3u, tid));
+#else
+    fe r0         = load_step(0u, tid);
+    fe dt0        = load_step(1u, tid);
+    fe inv_all_x0 = load_step(2u, tid);
+    fe dy0sq      = load_step(3u, tid);
+#endif
+
+    uint hi_mask = pc.mask0 & 0xFFFFE000u;
+    uint hi_tgt  = pc.target0 & hi_mask;
+
+    // Hot loop k = BATCH_N-1 .. 1 (late-load D_tilde saves 8 live regs across 1st fe_mul!)
+    for (int k = BATCH_N - 1; k >= 1; k--) {
+        fe prev_p  = load_scratch(wg, uint((k - 1) * 2 + 1), lid);
+        fe U       = fe_mul(inv_all_x0, prev_p);
+        fe D_tilde = load_scratch(wg, uint(k * 2 + 0), lid);
+        inv_all_x0 = fe_mul(inv_all_x0, D_tilde);
+        BWD_CHECK_PAIR(k, U);
+    }
+
+    // Peeled k = 0
+    BWD_CHECK_PAIR(0, inv_all_x0);
+}
+#endif

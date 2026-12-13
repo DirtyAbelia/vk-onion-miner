@@ -1,0 +1,13 @@
+# Generated Tor v3 onion key directories (contain secret keys!)
+*.onion/
+*.onion
+
+# Build artifacts & SPIR-V shaders
+vk-onion-miner
+*.spv
+*.o
+
+# Debug dumps & backups
+*.txt
+*.bak
+*.orig

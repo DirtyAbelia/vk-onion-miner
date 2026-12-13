@@ -1,0 +1,44 @@
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -10458,8 +10458,40 @@
+       /* offset < limit ? data : 0 */
+       return agx_icmpsel_to(b, dst, s1, s2, s0, agx_zero(), AGX_ICOND_ULT);
+ 
+-   case nir_op_iadd:
++   case nir_op_iadd: {
++      if (sz == 64 && !agx_isa_is_agx3(b->shader->key->dev.encoding)) {
++         agx_index ops[2] = { s0, s1 };
++         for (int k = 0; k < 2; k++) {
++            nir_instr *pi = nir_def_instr(instr->src[k].src.ssa);
++            if (pi->type == nir_instr_type_alu) {
++               nir_alu_instr *pa = nir_instr_as_alu(pi);
++               if (pa->op == nir_op_u2u64 && pa->src[0].src.ssa->bit_size == 32) {
++                  ops[k] = agx_abs(agx_extract_nir_src(b, pa->src[0].src, pa->src[0].swizzle[0]));
++               } else if (pa->op == nir_op_pack_64_2x32_split &&
++                          pa->src[0].src.ssa->bit_size == 32 &&
++                          nir_src_is_const(pa->src[1].src) &&
++                          nir_alu_src_as_uint(pa->src[1]) == 0) {
++                  ops[k] = agx_abs(agx_extract_nir_src(b, pa->src[0].src, pa->src[0].swizzle[0]));
++               }
++            }
++         }
++         for (int k = 0; k < 2; k++) {
++            nir_instr *pi = nir_def_instr(instr->src[k].src.ssa);
++            if (pi->type == nir_instr_type_alu) {
++               nir_alu_instr *pa = nir_instr_as_alu(pi);
++               if (pa->op == nir_op_umul_2x32_64 &&
++                   pa->src[0].src.ssa->bit_size == 32 &&
++                   pa->src[1].src.ssa->bit_size == 32) {
++                  agx_index m0 = agx_abs(agx_extract_nir_src(b, pa->src[0].src, pa->src[0].swizzle[0]));
++                  agx_index m1 = agx_abs(agx_extract_nir_src(b, pa->src[1].src, pa->src[1].swizzle[0]));
++                  return agx_imad_to(b, dst, m0, m1, ops[1 - k], 0);
++               }
++            }
++         }
++         return agx_iadd_to(b, dst, ops[0], ops[1], 0);
++      }
+       return agx_iadd_to(b, dst, s0, s1, 0);
++   }
+    case nir_op_imadshl_agx:
+       return agx_emit_imadshl_agx(b, instr, dst, s0, s1, s2, s3);
+    case nir_op_imsubshl_agx:
